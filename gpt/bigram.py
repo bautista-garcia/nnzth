@@ -1,4 +1,4 @@
-from tinygrad import Tensor
+from tinygrad import Tensor, TinyJit
 from tinygrad.dtype import dtypes
 import tinygrad.nn as nn 
 
@@ -9,6 +9,7 @@ max_iters = 3000
 eval_interval = 300
 learning_rate = 1e-2
 eval_iters = 200
+n_embd = 32
 Tensor.manual_seed(1337)
 
 # Shakespeare source
@@ -59,10 +60,17 @@ def estimate_loss():
 class BigramLanguageModel:
 
     def __init__(self):
-        self.token_embedding_table = nn.Embedding(vocab_size, vocab_size)
+        self.token_embedding_table = nn.Embedding(vocab_size, n_embd) # Embedding: char -> T(n_embd)
+        self.position_embedding_table = nn.Embedding(block_size, n_embd) # Embedding: pos(token) -> T(n_embd)
+        self.lm_head = nn.Linear(n_embd, vocab_size) 
 
     def forward(self, idx, targets=None):
-        logits = self.token_embedding_table(idx)
+        B, T = idx.shape
+
+        tok_emb = self.token_embedding_table(idx) # (B, T, C)
+        pos_emb = self.position_embedding_table(Tensor.arange(T)) # (T, C)
+        x = tok_emb + pos_emb 
+        logits = self.lm_head(x) # (B, T, vocab_size)
         if targets is None:
             loss = None
         else: 
@@ -86,28 +94,31 @@ class BigramLanguageModel:
 
 
 model = BigramLanguageModel()
-
-
-# create a PyTorch optimizer
 optimizer = nn.optim.AdamW(nn.state.get_parameters(model), lr=1e-3)
+
+# @TinyJit
+def train_step(xb, yb):
+    logits, loss = model(xb, yb)     
+    optimizer.zero_grad()
+    loss.backward()
+    return logits, loss    
+
+
+
 
 for iter in range(max_iters):
 
     # every once in a while evaluate the loss on train and val sets
     if iter % eval_interval == 0:
         losses = estimate_loss()
-        print(losses)
         print(f"step {iter}: train loss {losses['train'].item():.4f}, val loss {losses['val'].item():.4f}")
         Tensor.training = True
 
-    # sample a batch of data
     xb, yb = get_batch('train')
-
-    # evaluate the loss
-    logits, loss = model(xb, yb)
-    optimizer.zero_grad()
-    loss.backward()
+    with Tensor.train():             
+        logits, loss = train_step(xb, yb)  
     optimizer.step()
+
 
 # generate from the model
 context = Tensor.zeros((1, 1), dtype=dtypes.long)
