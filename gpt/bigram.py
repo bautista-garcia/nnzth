@@ -5,7 +5,7 @@ import tinygrad.nn as nn
 # hyperparameters
 batch_size = 32 # how many independent sequences will we process in parallel?
 block_size = 8 # what is the maximum context length for predictions?
-max_iters = 300
+max_iters = 5000
 eval_interval = 300
 learning_rate = 1e-3
 eval_iters = 200
@@ -56,6 +56,16 @@ def estimate_loss():
         out[split] = losses.mean()
     return out
 
+class MultiHeadAttention:
+    def __init__(self, num_heads, head_size):
+        self.heads = [Head(head_size) for _ in range(num_heads)]
+
+    def forward(self, x):
+        return Tensor.cat(*[h(x) for h in self.heads], dim=-1)
+    
+    def __call__(self, x):
+        return self.forward(x)
+
 class Head:
     def __init__(self, head_size):
         self.key = nn.Linear(n_embd, head_size, bias=False)
@@ -83,7 +93,7 @@ class BigramLanguageModel:
     def __init__(self):
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd) # Embedding: char -> T(n_embd)
         self.position_embedding_table = nn.Embedding(block_size, n_embd) # Embedding: pos(token) -> T(n_embd)
-        self.sa_head = Head(n_embd)
+        self.sa_heads = MultiHeadAttention(4, n_embd // 4) # When concatenating results we end up with Tensor.cat((B, T, C//4) * 4) = (B, T,C)
         self.lm_head = nn.Linear(n_embd, vocab_size) 
 
     def forward(self, idx, targets=None):
@@ -92,7 +102,7 @@ class BigramLanguageModel:
         tok_emb = self.token_embedding_table(idx) # (B, T, C)
         pos_emb = self.position_embedding_table(Tensor.arange(T)) # (T, C)
         x = tok_emb + pos_emb 
-        x = self.sa_head(x) # (B, T, C)
+        x = self.sa_heads(x) # (B, T, C)
         logits = self.lm_head(x) # (B, T, vocab_size)
         if targets is None:
             loss = None
