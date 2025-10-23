@@ -3,13 +3,17 @@ from tinygrad.dtype import dtypes
 import tinygrad.nn as nn 
 
 # hyperparameters
-batch_size = 32 # how many independent sequences will we process in parallel?
-block_size = 8 # what is the maximum context length for predictions?
-max_iters = 5000
-eval_interval = 300
-learning_rate = 1e-3
+batch_size = 64 # how many independent sequences will we process in parallel?
+block_size = 256 # what is the maximum context length for predictions?
+max_iters = 500
+eval_interval = 500
+learning_rate = 3e-4
 eval_iters = 200
-n_embd = 32
+n_embd = 192 
+n_head = 6
+n_layer = 2
+dropout = 0.2
+
 Tensor.manual_seed(1337)
 
 # Shakespeare source
@@ -56,22 +60,34 @@ def estimate_loss():
         out[split] = losses.mean()
     return out
 
-class MultiHeadAttention:
-    def __init__(self, num_heads, head_size):
-        self.heads = [Head(head_size) for _ in range(num_heads)]
+class Dropout:
+    def __init__(self, p=0.5):
+        self.p = p 
 
-    def forward(self, x):
-        return Tensor.cat(*[h(x) for h in self.heads], dim=-1)
-    
     def __call__(self, x):
-        return self.forward(x)
+        return Tensor.dropout(x, self.p)
 
+class LayerNorm:
+    def __init__(self, dim, eps=1e-5):
+        self.eps = eps
+        self.gamma = Tensor.ones(dim)
+        self.beta = Tensor.zeros(dim)
+  
+    def __call__(self, x):
+        # calculate the forward pass
+        xmean = x.mean(1, keepdim=True) # batch mean
+        xvar = x.var(1, keepdim=True) # batch variance
+        xhat = (x - xmean) / Tensor.sqrt(xvar + self.eps) # normalize to unit variance
+        self.out = self.gamma * xhat + self.beta
+        return self.out
+  
 class Head:
     def __init__(self, head_size):
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
         self.tril = Tensor.tril(Tensor.ones((block_size, block_size)))
+        self.dropout = Dropout(dropout)
 
     def forward(self, x):
         B, T, C = x.shape
@@ -81,9 +97,51 @@ class Head:
         wei = q @ k.transpose(-2, -1) * C**-0.5 # (B, T, H) @ (B, H, T) = (B, T, T)
         wei = wei.masked_fill((self.tril[:T, :T] == 0), float('-inf'))
         wei = wei.softmax(-1)
+        wei = self.dropout(wei)
         v = self.value(x)
         out = wei @ v
         return out
+    
+    def __call__(self, x):
+        return self.forward(x)
+
+class MultiHeadAttention:
+    def __init__(self, num_heads, head_size):
+        self.heads = [Head(head_size) for _ in range(num_heads)]
+        self.proj = nn.Linear(n_embd, n_embd)
+        self.dropout = Dropout(dropout)
+
+    def forward(self, x):
+        out = Tensor.cat(*[h(x) for h in self.heads], dim=-1)
+        out = self.dropout(self.proj(out))
+        return out
+    
+    def __call__(self, x):
+        return self.forward(x)
+
+    
+class FeedForward:
+    def __init__(self, n_embd):
+        self.net = [nn.Linear(n_embd, 4 * n_embd), Tensor.relu, nn.Linear(4 * n_embd, n_embd), Dropout(dropout)]
+
+    def forward(self, x: Tensor):
+        return x.sequential(self.net)
+    
+    def __call__(self, x):
+        return self.forward(x)
+    
+class Block:
+    def __init__(self, n_embd, n_head):
+        head_size = n_embd // n_head 
+        self.sa = MultiHeadAttention(n_head, head_size)
+        self.ffwd = FeedForward(n_embd)
+        self.ln1 = LayerNorm(n_embd)
+        self.ln2 = LayerNorm(n_embd)
+
+    def forward(self, x):
+        x = x + self.sa(self.ln1(x))
+        x = x + self.ffwd(self.ln2(x)) 
+        return x 
     
     def __call__(self, x):
         return self.forward(x)
@@ -93,7 +151,8 @@ class BigramLanguageModel:
     def __init__(self):
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd) # Embedding: char -> T(n_embd)
         self.position_embedding_table = nn.Embedding(block_size, n_embd) # Embedding: pos(token) -> T(n_embd)
-        self.sa_heads = MultiHeadAttention(4, n_embd // 4) # When concatenating results we end up with Tensor.cat((B, T, C//4) * 4) = (B, T,C)
+        self.blocks = [Block(n_embd, n_head=n_head) for _ in range(n_layer)]
+        self.ln_f = LayerNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, vocab_size) 
 
     def forward(self, idx, targets=None):
@@ -102,7 +161,7 @@ class BigramLanguageModel:
         tok_emb = self.token_embedding_table(idx) # (B, T, C)
         pos_emb = self.position_embedding_table(Tensor.arange(T)) # (T, C)
         x = tok_emb + pos_emb 
-        x = self.sa_heads(x) # (B, T, C)
+        x = x.sequential(self.blocks)
         logits = self.lm_head(x) # (B, T, vocab_size)
         if targets is None:
             loss = None
@@ -130,7 +189,7 @@ class BigramLanguageModel:
 model = BigramLanguageModel()
 optimizer = nn.optim.AdamW(nn.state.get_parameters(model), lr=1e-3)
 
-# @TinyJit
+@TinyJit
 def train_step(xb, yb):
     logits, loss = model(xb, yb)     
     optimizer.zero_grad()
